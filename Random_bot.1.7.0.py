@@ -29,10 +29,10 @@ DB_NAME = str(Path(__file__).resolve().parent / "Random_bot.1.7.db")
 WINTER_DB_NAME = "Newyear_random.db"
 DEVELOPER_CHAT_ID = 123456789
 # ========================
-TOKEN = "Token"
+TOKEN = "token"
 bot = telebot.TeleBot(TOKEN, use_class_middlewares=True)
 
-OPENBOT_KEY = "Token"
+OPENBOT_KEY = "token"
 openbot = openbot_api.OpenbotAPI(api_key=OPENBOT_KEY, bot=bot)
 
 
@@ -67,6 +67,10 @@ class EarlyWinterSplashMiddleware(BaseMiddleware):
         # На заставке должны работать кнопки таймера и режим сотрудника.
         if is_callback and value.startswith('launch:'):
             return None
+        # Сначала регистрируем пользователя. Иначе middleware отменяет /start
+        # раньше основного start_bot, а Openbot API не знает его роль.
+        if not is_callback and cmd == '/start' and update.chat.type == 'private':
+            _launch_register_user(user)
         # /start показывает заставку ВСЕМ, включая администрацию.
         # Для сотрудников на ней есть кнопки входа и управления запуском.
         # Другие команды сотрудников не блокируем: закрытые игры и разделы
@@ -681,72 +685,68 @@ def toggle_user_setting(user_id, setting_name):
         return new_val
     
 def get_openbot_user(user_id):
-    """Глобальные данные игрока из openbot (локально, без HTTP): {'status', 'level'} или None."""
+    """Единый источник роли — глобальный Openbot API, а не старый get_id()."""
     try:
-        data = openbot.get_id(user_id)
-        if not data:
+        data = openbot.get_user(user_id)
+        if not isinstance(data, dict) or not data.get('exists'):
             return None
-        return {
-            "status": str(data[6] or "user").strip().lower(),
-            "level": int(data[10] or 1),
-        }
-    except Exception as e:
-        print(f"[OpenBot ID] Ошибка чтения данных {user_id}: {e}")
-        return None
-    
-
-def sync_global_status(user_id, *, global_ban=None):
-    """Синхронизирует отображаемый статус без изменения роли в Openbot ID.
-
-    Исходная роль берётся из центрального Openbot ID. Локальные и глобальные
-    наказания не изменяют её, а только временно показывают «Забаненный».
-    Если все наказания сняты, сразу возвращается исходная роль (developer и т.д.).
-    """
-    try:
-        global_user = get_openbot_user(user_id)
-        if not global_user:
-            return False
-
-        if global_ban is None:
-            global_ban = openbot.get_global_ban(user_id)
-        if not isinstance(global_ban, dict) or not isinstance(
-            global_ban.get('banned'), bool
-        ):
-            raise ValueError('Openbot API не вернул статус глобального бана')
-
-        local_ban = _punishment_get(user_id)
-        global_kind = (
-            global_ban.get('kind') if global_ban['banned'] else None
-        )
-        role = str(global_user.get('status') or 'user').lower()
-        level = int(global_user.get('level') or 1)
-        status = 'banned' if local_ban or global_kind else role
-        reason = (
-            local_ban.get('reason') if local_ban
-            else global_ban.get('reason') if global_kind else None
-        )
-
-        with conn:
-            row = conn.execute(
-                'SELECT status, role_level, ban_reason, global_ban_kind '
-                'FROM users WHERE user_id=?', (user_id,),
-            ).fetchone()
-            if not row:
-                return False
-            values = (status, level, reason, global_kind)
-            if tuple(row) == values:
-                return False
-            conn.execute(
-                'UPDATE users SET status=?, role_level=?, '
-                'ban_reason=?, global_ban_kind=? WHERE user_id=?',
-                (*values, user_id),
-            )
-        return True
+        role = str(data.get('status') or 'user').strip().lower()
+        if role not in {'owner', 'developer', 'admin', 'tester', 'coder', 'user', 'banned'}:
+            return None
+        return {'status': role, 'level': int(data.get('level') or 1)}
     except Exception as exc:
         logging.getLogger('random_bot.status').warning(
-            'Не удалось синхронизировать статус user_id=%s: %s',
-            user_id, exc,
-        )
+            'Openbot ID недоступен для %s: %s', user_id, exc)
+        return None
+
+
+def sync_global_status(user_id, *, global_ban=None):
+    """Копирует глобальную роль в профиль, сохраняя местные/глобальные баны.
+
+    Чтение роли не зависит от доступности API блокировок. При сетевом сбое
+    прежний известный глобальный бан не снимается.
+    """
+    info = get_openbot_user(user_id)
+    if not info:
+        return False
+    uid = int(user_id)
+    try:
+        with sqlite3.connect(DB_NAME, timeout=15) as db:
+            existing = db.execute(
+                'SELECT status, role_level, ban_reason, global_ban_kind '
+                'FROM users WHERE user_id=?', (uid,)).fetchone()
+        if existing is None:
+            return False
+        # Если API наказаний временно недоступен, используем существующий маркер.
+        if global_ban is None:
+            try:
+                global_ban = openbot.get_global_ban(uid)
+            except Exception as exc:
+                logging.getLogger('random_bot.status').warning(
+                    'Не удалось получить глобальный бан %s: %s', uid, exc)
+        ban_valid = (isinstance(global_ban, dict) and
+                     isinstance(global_ban.get('banned'), bool))
+        global_kind = (global_ban.get('kind') if global_ban['banned'] else None) if ban_valid else existing[3]
+        # Пустой kind при banned=True: считаем активным глобальным баном.
+        if ban_valid and global_ban['banned'] and not global_kind:
+            global_kind = 'global_ban'
+        local_ban = _punishment_get(uid)
+        role = info['status']
+        is_banned = bool(local_ban or global_kind or role == 'banned')
+        status = 'banned' if is_banned else role
+        reason = (local_ban.get('reason') if local_ban else
+                  global_ban.get('reason') if ban_valid and global_kind else
+                  existing[2] if global_kind else None)
+        values = (status, int(info['level']), reason, global_kind)
+        if tuple(existing) == values:
+            return False
+        with sqlite3.connect(DB_NAME, timeout=15) as db:
+            db.execute('UPDATE users SET status=?, role_level=?, ban_reason=?, '
+                       'global_ban_kind=? WHERE user_id=?', (*values, uid))
+        return True
+    except Exception:
+        logging.getLogger('random_bot.status').exception(
+            'Ошибка синхронизации Openbot ID uid=%s', uid)
         return False
 
 
@@ -1575,6 +1575,7 @@ def main_mune():
     markup.add(types.InlineKeyboardButton("🏆 Мои титулы", callback_data="winter_titles"),
                types.InlineKeyboardButton("📊 Лидеры", callback_data="winter_leaders"))
     markup.add(types.InlineKeyboardButton("📅 Календарь декабря", callback_data="dec_cal_open"))
+    markup.add(types.InlineKeyboardButton('🎂 День рождения Openbot.Ai', callback_data='birthday:open'))
     return markup
 
 def main_mune_reply():
@@ -1585,8 +1586,432 @@ def main_mune_reply():
     markup.row(types.KeyboardButton("🏪 Рынок"), types.KeyboardButton("⚙️ Настройки"))
     markup.row(types.KeyboardButton("🏆 Мои титулы"), types.KeyboardButton("📊 Лидеры"))
     markup.add(types.KeyboardButton("📅 Календарь декабря"))
+    markup.add(types.KeyboardButton('🎂 День рождения Openbot.Ai'))
     return markup
 
+
+
+# ============= 🎂 ДЕНЬ РОЖДЕНИЯ OPENBOT.AI — 1 ГОД =============
+# Отдельное мероприятие: 27.12.2026–03.01.2027 (МСК).
+# До открытия сотрудники тестируют мини-игры БЕЗ реальных наград.
+from datetime import datetime as _birthday_datetime
+from zoneinfo import ZoneInfo as _birthday_ZoneInfo
+from datetime import timedelta as _birthday_timedelta
+import secrets as _birthday_secrets
+import threading as _birthday_threading
+
+_BIRTHDAY_TZ = _birthday_ZoneInfo('Europe/Moscow')
+_BIRTHDAY_START = _birthday_datetime(2026, 12, 27, 0, 0, tzinfo=_BIRTHDAY_TZ)
+_BIRTHDAY_END = _birthday_datetime(2027, 1, 4, 0, 0, tzinfo=_BIRTHDAY_TZ)
+_BIRTHDAY_TITLE_KEY = 'birthday_first_year'
+PROFILE_TITLES[_BIRTHDAY_TITLE_KEY] = '🎂 С нами с первого года'
+_BIRTHDAY_LOCK = _birthday_threading.RLock()
+_BIRTHDAY_GAMES = {
+    'balloons': '🎈 Лопни шарик',
+    'cake': '🎂 Собери торт',
+    'surprise': '🎁 Тайный подарок',
+}
+
+
+def _birthday_staff(uid):
+    return random_role(uid) in {'owner','developer','admin','tester'}
+
+
+def _birthday_now():
+    return _birthday_datetime.now(_BIRTHDAY_TZ)
+
+
+def _birthday_splash_enabled():
+    """Отдельный переключатель заставки дня рождения; не меняет дату и награды."""
+    with sqlite3.connect(DB_NAME, timeout=15) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS system_settings (key TEXT PRIMARY KEY, value TEXT)')
+        row = db.execute("SELECT value FROM system_settings WHERE key='birthday_splash'").fetchone()
+    return row is None or row[0] == '1'
+
+
+def _birthday_set_splash(enabled):
+    with sqlite3.connect(DB_NAME, timeout=15) as db:
+        db.execute("INSERT INTO system_settings(key,value) VALUES('birthday_splash',?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   ('1' if enabled else '0',))
+
+
+def _birthday_active():
+    return _BIRTHDAY_START <= _birthday_now() < _BIRTHDAY_END
+
+
+def _birthday_init():
+    with sqlite3.connect(DB_NAME, timeout=15) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS birthday_gifts ('
+                   'user_id INTEGER PRIMARY KEY, claimed_at TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS birthday_game_rewards ('
+                   'user_id INTEGER NOT NULL, day TEXT NOT NULL, '
+                   'game TEXT NOT NULL, claimed_at TEXT NOT NULL, '
+                   'PRIMARY KEY(user_id, day, game))')
+        db.execute('CREATE TABLE IF NOT EXISTS birthday_sessions ('
+                   'user_id INTEGER PRIMARY KEY, mode TEXT NOT NULL, '
+                   'step INTEGER NOT NULL DEFAULT 0, correct INTEGER NOT NULL DEFAULT 0, '
+                   'nonce TEXT NOT NULL, test INTEGER NOT NULL DEFAULT 0)')
+
+
+_birthday_init()
+
+
+def _birthday_event_db():
+    return Path(__file__).resolve().parent / WINTER_DB_NAME
+
+
+def _birthday_claim(uid):
+    """Once per player, atomic grant with existing winter database."""
+    # Game/account creation is separate and idempotent; the grant itself is atomic.
+    try:
+        with sqlite3.connect(DB_NAME, timeout=20) as db:
+            db.execute('ATTACH DATABASE ? AS birthday_winter', (str(_birthday_event_db()),))
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM users WHERE user_id=?', (uid,)).fetchone():
+                return False, 'Сначала создай профиль через /start.'
+            row = db.execute('INSERT OR IGNORE INTO birthday_gifts(user_id,claimed_at) VALUES(?,?)',
+                             (uid, _birthday_now().isoformat()))
+            if not row.rowcount:
+                return False, '✅ Ты уже забрал подарок первого дня рождения!'
+            db.execute('UPDATE users SET coins=COALESCE(coins,0)+10000 WHERE user_id=?', (uid,))
+            db.execute('INSERT INTO birthday_winter.winter_players(user_id,snowflakes) VALUES(?,100) '
+                       'ON CONFLICT(user_id) DO UPDATE SET snowflakes=snowflakes+100', (uid,))
+            db.execute("INSERT INTO birthday_winter.winter_cases(user_id,case_key,count) "
+                       "VALUES(?,'gold',3) ON CONFLICT(user_id,case_key) "
+                       "DO UPDATE SET count=count+3", (uid,))
+            db.execute('INSERT OR IGNORE INTO birthday_winter.winter_owned_titles '
+                       '(user_id,title_key,price) VALUES(?,?,0)', (uid, _BIRTHDAY_TITLE_KEY))
+        return True, ('🎉 <b>ПОДАРОК ПОЛУЧЕН!</b>\n\n'
+                      '💰 +10 000 монет\n❄️ +100 снежинок\n'
+                      '🥇 +3 золотых кейса\n'
+                      '🏆 Новый титул «🎂 С нами с первого года»!\n\n'
+                      'Титул можно установить в разделе «Мои титулы».')
+    except Exception:
+        logging.getLogger('birthday').exception('Ошибка выдачи подарка Openbot uid=%s', uid)
+        return False, '⚠️ Ошибка выдачи подарка. Повтори попытку позже.'
+
+
+def _birthday_game_reward(uid, game):
+    """Award each game at most once daily; on retries no double payout."""
+    day = _birthday_now().date().isoformat()
+    try:
+        with sqlite3.connect(DB_NAME, timeout=20) as db:
+            db.execute('ATTACH DATABASE ? AS birthday_winter', (str(_birthday_event_db()),))
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('INSERT OR IGNORE INTO birthday_game_rewards '
+                             '(user_id,day,game,claimed_at) VALUES(?,?,?,?)',
+                             (uid, day, game, _birthday_now().isoformat()))
+            if not row.rowcount:
+                return '✅ Награда за эту игру сегодня уже получена. Завтра можно снова!'
+            db.execute('UPDATE users SET coins=COALESCE(coins,0)+150 WHERE user_id=?', (uid,))
+            db.execute('INSERT INTO birthday_winter.winter_players(user_id,snowflakes) VALUES(?,2) '
+                       'ON CONFLICT(user_id) DO UPDATE SET snowflakes=snowflakes+2', (uid,))
+        return '💰 +150 монет · ❄️ +2 снежинки'
+    except Exception:
+        logging.getLogger('birthday').exception('Ошибка награды мини-игры uid=%s game=%s', uid, game)
+        return '⚠️ Ошибка начисления. Обратись к администрации.'
+
+
+def _birthday_waiting():
+    """Единственная проверка ожидания: /bday off сразу открывает праздник."""
+    return _birthday_splash_enabled() and _birthday_now() < _BIRTHDAY_START
+
+
+def _birthday_screen(uid, staff_mode=False, force_countdown=False):
+    """Заставка ДО праздника, обычное меню ПОСЛЕ ожидания.
+
+    Кнопки игр/подарка не имеют собственных календарных блокировок.
+    """
+    now = _birthday_now()
+    waiting = _birthday_waiting() or (force_countdown and now < _BIRTHDAY_START)
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    if waiting:
+        seconds = max(0, int((_BIRTHDAY_START - now).total_seconds()))
+        days, rest = divmod(seconds, 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes = rest // 60
+        text = ('🎂 <b>OPENBOT.AI · НАМ СКОРО 1 ГОД!</b>\n'
+                '━━━━━━━━━━━━━━━━━━\n\n'
+                '🎉 Готовим первый день рождения нашего сообщества!\n\n'
+                f'⏳ До открытия: <b>{days} д. {hours:02d} ч. {minutes:02d} мин.</b>\n'
+                '📅 27 декабря 2026, 00:00 МСК\n\n'
+                '🎁 В день открытия тебя ждут игры и подарок.')
+        kb.add(types.InlineKeyboardButton('🔄 Обновить отсчёт', callback_data='birthday:open'))
+        if _birthday_staff(uid):
+            kb.add(types.InlineKeyboardButton('🧪 Войти как сотрудник', callback_data='birthday:staff_enter'))
+        kb.add(types.InlineKeyboardButton('🏠 Главное меню', callback_data='birthday:home'))
+        return text, kb
+
+    text = ('🎂 <b>OPENBOT.AI · НАМ 1 ГОД!</b>\n'
+            '━━━━━━━━━━━━━━━━━━\n\n'
+            '🎉 Добро пожаловать на день рождения Openbot.Ai!\n'
+            '🎮 Выбирай праздничные игры.\n'
+            '🎁 Забирай подарок первого года!\n\n'
+            '👇 Выбери раздел:')
+    if staff_mode and _birthday_staff(uid) and now < _BIRTHDAY_START:
+        text += '\n\n🧪 <i>Режим сотрудника: игры без начисления наград.</i>'
+        kb.row(types.InlineKeyboardButton('🎮 Игры', callback_data='birthday:games:1'),
+               types.InlineKeyboardButton('🎁 Подарок (просмотр)', callback_data='birthday:gift_test'))
+    else:
+        kb.row(types.InlineKeyboardButton('🎮 Игры', callback_data='birthday:games:0'),
+               types.InlineKeyboardButton('🎁 Подарок', callback_data='birthday:gift'))
+    kb.add(types.InlineKeyboardButton('🏠 Главное меню', callback_data='birthday:home'))
+    return text, kb
+
+
+def _birthday_games_menu(uid, test):
+    if test and not _birthday_staff(uid):
+        return None
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    buttons = [types.InlineKeyboardButton(name, callback_data=f'birthday:start:{key}:{int(test)}')
+               for key, name in _BIRTHDAY_GAMES.items()]
+    for start in range(0, len(buttons), 2):
+        kb.row(*buttons[start:start+2])
+    kb.add(types.InlineKeyboardButton('⬅️ Назад',
+                                      callback_data='birthday:staff_enter' if test else 'birthday:open'))
+    text = ('🧪 <b>ТЕСТ ПРАЗДНИЧНЫХ ИГР</b>' if test else '🎮 <b>ИГРЫ ДНЯ РОЖДЕНИЯ</b>')
+    text += ('\n\nВ тестовом режиме награды не начисляются.' if test else
+             '\n\nЗа победу: +150 монет и +2 снежинки. Награда каждой игры — раз в день.')
+    return text, kb
+
+
+def _birthday_game_view(game, step, correct, nonce, test, note=''):
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    if game == 'balloons':
+        text = '🎈 <b>ЛОПНИ ШАРИК</b>\n\nОдин из шариков содержит праздничный приз. Выбирай!'
+        labels = ['🎈 Красный', '🎈 Синий', '🎈 Золотой']
+    elif game == 'cake':
+        steps = ['корж', 'ягоды', 'свечу']
+        text = ('🎂 <b>СОБЕРИ ТОРТ</b>\n\n'
+                f'Шаг {step+1}/3. Добавь: <b>{steps[step]}</b>.\n'
+                'Собери ингредиенты в правильном порядке!')
+        labels = ['🍰 Корж', '🍓 Ягоды', '🕯 Свеча']
+    else:
+        text = '🎁 <b>ТАЙНЫЙ ПОДАРОК</b>\n\nВ какой коробке спрятан сюрприз?'
+        labels = ['🎁 1', '🎁 2', '🎁 3']
+    kb.row(*(types.InlineKeyboardButton(label, callback_data=f'birthday:move:{nonce}:{i}')
+             for i, label in enumerate(labels)))
+    kb.add(types.InlineKeyboardButton('⬅️ К играм', callback_data=f'birthday:games:{int(test)}'))
+    if note:
+        text += '\n\n' + html.escape(note)
+    return text, kb
+
+
+def _birthday_start_game(uid, game, test):
+    if game not in _BIRTHDAY_GAMES:
+        return None
+    if test and not _birthday_staff(uid):
+        return None
+    nonce = _birthday_secrets.token_hex(5)
+    correct = random.randrange(3)
+    with sqlite3.connect(DB_NAME, timeout=15) as db:
+        db.execute('INSERT INTO birthday_sessions(user_id,mode,step,correct,nonce,test) '
+                   'VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET '
+                   'mode=excluded.mode,step=excluded.step,correct=excluded.correct,'
+                   'nonce=excluded.nonce,test=excluded.test',
+                   (uid, game, 0, correct, nonce, int(test)))
+    return _birthday_game_view(game, 0, correct, nonce, test)
+
+
+def _birthday_move(uid, nonce, choice):
+    if choice not in (0, 1, 2):
+        return None
+    with _BIRTHDAY_LOCK:
+        with sqlite3.connect(DB_NAME, timeout=15) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT mode,step,correct,test FROM birthday_sessions '
+                             'WHERE user_id=? AND nonce=?', (uid, nonce)).fetchone()
+            if not row:
+                return None
+            game, step, correct, test = row
+            if test and not _birthday_staff(uid):
+                return None
+            won = choice == (step if game == 'cake' else correct)
+            finished = not won or game != 'cake' or step == 2
+            if finished:
+                db.execute('DELETE FROM birthday_sessions WHERE user_id=? AND nonce=?', (uid, nonce))
+            else:
+                step += 1
+                nonce = _birthday_secrets.token_hex(5)
+                db.execute('UPDATE birthday_sessions SET step=?,nonce=? WHERE user_id=?',
+                           (step, nonce, uid))
+        if not finished:
+            return _birthday_game_view(game, step, correct, nonce, bool(test), '✅ Правильно! Продолжаем.')
+        text = ('🎉 <b>ПОБЕДА!</b>\n\n' if won else '❄️ <b>Не получилось!</b>\n\n')
+        text += _BIRTHDAY_GAMES[game] + '\n'
+        if won:
+            text += ('🧪 Тест пройден, награды не начислялись.' if test else
+                     _birthday_game_reward(uid, game))
+        else:
+            text += 'Можешь попробовать ещё раз.'
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.row(types.InlineKeyboardButton('🔄 Повторить', callback_data=f'birthday:start:{game}:{int(test)}'),
+               types.InlineKeyboardButton('⬅️ К играм', callback_data=f'birthday:games:{int(test)}'))
+        return text, kb
+
+
+def _birthday_edit(call, caption, keyboard):
+    try:
+        bot.edit_message_text(caption, chat_id=call.message.chat.id,
+                              message_id=call.message.message_id,
+                              reply_markup=keyboard, parse_mode='HTML')
+    except apihelper.ApiTelegramException as exc:
+        if 'message is not modified' not in str(exc).lower():
+            raise
+
+
+def _birthday_reply_open(message):
+    caption, keyboard = _birthday_screen(message.from_user.id)
+    bot.send_message(message.chat.id, caption, reply_markup=keyboard, parse_mode='HTML')
+
+
+# 🎂 Краткая команда управления заставкой дня рождения: /bday
+# Переключатель влияет только на экран ожидания; игры и подарок доступны всегда.
+def _bday_admin(uid, chat):
+    if getattr(chat, 'type', None) != 'private':
+        return False
+    return random_role(uid) in {'owner', 'developer', 'admin'}
+
+
+def _bday_panel():
+    enabled = _birthday_splash_enabled()
+    caption = ('🎂 <b>ЗАСТАВКА ДНЯ РОЖДЕНИЯ</b>\n\n'
+               f'Состояние: <b>{"🟢 Включена" if enabled else "🔴 Выключена"}</b>\n\n'
+               'При выключении кнопка дня рождения сразу показывает праздничное меню. '
+               'Переключатель влияет только на заставку, а не на игры и подарки.')
+    kb = types.InlineKeyboardMarkup()
+    if enabled:
+        kb.add(types.InlineKeyboardButton('🔴 Отключить заставку', callback_data='bday:off'))
+    else:
+        kb.add(types.InlineKeyboardButton('🟢 Включить заставку', callback_data='bday:on'))
+    return caption, kb
+
+
+@bot.message_handler(commands=['bday'])
+def bday_command(message):
+    if not _bday_admin(message.from_user.id, message.chat):
+        return bot.reply_to(message, '⛔ Команда доступна администрации в личных сообщениях.')
+    parts = (message.text or '').split()
+    if len(parts) > 2 or (len(parts) == 2 and parts[1].lower() not in ('on', 'off')):
+        return bot.reply_to(message, 'Используй /bday, /bday on или /bday off')
+    if len(parts) == 2:
+        _birthday_set_splash(parts[1].lower() == 'on')
+    caption, kb = _bday_panel()
+    return bot.send_message(message.chat.id, caption, reply_markup=kb, parse_mode='HTML')
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith('bday:'))
+def bday_callback(call):
+    if not _bday_admin(call.from_user.id, call.message.chat):
+        return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
+    action = call.data.partition(':')[2]
+    if action not in ('on', 'off'):
+        return bot.answer_callback_query(call.id, 'Неизвестная кнопка', show_alert=True)
+    _birthday_set_splash(action == 'on')
+    bot.answer_callback_query(call.id, '✅ Настройка сохранена')
+    caption, kb = _bday_panel()
+    try:
+        bot.edit_message_text(caption, chat_id=call.message.chat.id,
+                              message_id=call.message.message_id,
+                              reply_markup=kb, parse_mode='HTML')
+    except apihelper.ApiTelegramException as exc:
+        if 'message is not modified' not in str(exc).lower():
+            raise
+
+
+@bot.message_handler(commands=['birthday'])
+def _birthday_command(message):
+    _birthday_reply_open(message)
+
+
+@bot.message_handler(func=lambda m: (m.text or '').strip() == '🎂 День рождения Openbot.Ai')
+def _birthday_reply_button(message):
+    _birthday_reply_open(message)
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith('birthday:'))
+def _birthday_callback(call):
+    uid = call.from_user.id
+    parts = (call.data or '').split(':')
+    action = parts[1] if len(parts) > 1 else ''
+    staff = _birthday_staff(uid)
+
+    # Единственный экран ожидания: старые кнопки не обходят его.
+    # Сотрудник может войти в тестовое меню через отдельную кнопку.
+    staff_testing = (staff and (action == 'gift_test' or
+                  (action == 'games' and len(parts) == 3 and parts[2] == '1') or
+                  (action == 'start' and len(parts) == 4 and parts[3] == '1') or
+                  action == 'move'))
+    if _birthday_waiting() and action not in ('open', 'home', 'staff_enter') and not staff_testing:
+        caption, keyboard = _birthday_screen(uid)
+        bot.answer_callback_query(call.id, '⏳ До открытия ещё есть время')
+        return _birthday_edit(call, caption, keyboard)
+
+    if action == 'home' and len(parts) == 2:
+        caption, keyboard = ('🏠 <b>Random Bot · ГЛАВНОЕ МЕНЮ</b>', main_mune())
+    elif action == 'open' and len(parts) == 2:
+        caption, keyboard = _birthday_screen(uid)
+    elif action in ('staff_enter', 'staff') and len(parts) == 2:
+        if not staff:
+            return bot.answer_callback_query(call.id, '⛔ Только для сотрудников', show_alert=True)
+        caption, keyboard = _birthday_screen(uid, staff_mode=True)
+        # Войти как сотрудник открывает МЕНЮ, а не повторяет заставку.
+        if _birthday_waiting():
+            # Прямое меню сотрудника, независимо от заставки.
+            caption = ('🎂 <b>OPENBOT.AI · ДЕНЬ РОЖДЕНИЯ</b>\n'
+                       '━━━━━━━━━━━━━━━━━━\n\n'
+                       '🧪 <b>Режим сотрудника</b>\n'
+                       'Можно проверять игры и подарок без реальных начислений.')
+            keyboard = types.InlineKeyboardMarkup(row_width=2)
+            keyboard.row(types.InlineKeyboardButton('🎮 Игры', callback_data='birthday:games:1'),
+                         types.InlineKeyboardButton('🎁 Подарок (просмотр)', callback_data='birthday:gift_test'))
+            keyboard.add(types.InlineKeyboardButton('⬅️ К заставке', callback_data='birthday:open'))
+    elif action == 'games' and len(parts) == 3 and parts[2] in ('0', '1'):
+        test = parts[2] == '1'
+        if test and not staff:
+            return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
+        result = _birthday_games_menu(uid, test)
+        if result is None:
+            return bot.answer_callback_query(call.id, 'Игры недоступны', show_alert=True)
+        caption, keyboard = result
+    elif action == 'gift_test' and len(parts) == 2:
+        if not staff:
+            return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
+        caption = ('🎁 <b>ПОДАРОК ПЕРВОГО ГОДА</b>\n\n'
+                   '💰 10 000 монет\n❄️ 100 снежинок\n'
+                   '🥇 3 золотых кейса\n🏆 Титул «🎂 С нами с первого года»\n\n'
+                   '🧪 Это просмотр сотрудника. Ничего не начислено.')
+        keyboard = types.InlineKeyboardMarkup()
+        keyboard.add(types.InlineKeyboardButton('⬅️ Назад', callback_data='birthday:staff_enter'))
+    elif action == 'gift' and len(parts) == 2:
+        ok, notice = _birthday_claim(uid)
+        if not ok:
+            return bot.answer_callback_query(call.id, notice[:190], show_alert=True)
+        caption = notice
+        keyboard = types.InlineKeyboardMarkup()
+        keyboard.add(types.InlineKeyboardButton('🎂 К празднику', callback_data='birthday:open'))
+    elif action == 'start' and len(parts) == 4 and parts[3] in ('0', '1'):
+        test = parts[3] == '1'
+        if test and not staff:
+            return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
+        result = _birthday_start_game(uid, parts[2], test)
+        if result is None:
+            return bot.answer_callback_query(call.id, 'Игра недоступна', show_alert=True)
+        caption, keyboard = result
+    elif action == 'move' and len(parts) == 4:
+        try:
+            choice = int(parts[3])
+        except ValueError:
+            return bot.answer_callback_query(call.id, 'Неверная кнопка', show_alert=True)
+        result = _birthday_move(uid, parts[2], choice)
+        if result is None:
+            return bot.answer_callback_query(call.id, '⏳ Старая или недоступная партия', show_alert=True)
+        caption, keyboard = result
+    else:
+        return bot.answer_callback_query(call.id, 'Неизвестная кнопка', show_alert=True)
+    bot.answer_callback_query(call.id)
+    return _birthday_edit(call, caption, keyboard)
 
 def send_main_reply_menu(chat_id, first_name=None, text=None):
     if text is None:
@@ -2056,6 +2481,10 @@ def _feature_for_update(update):
                       '⬅ Главное меню', '⬅ В главное меню', '⬅ Игры',
                       '⬅ Магазин', '⬅ Зимняя лавка', '📅 Календарь декабря',
                       '🏆 Мои титулы', '📊 Лидеры', '⭐ Магазин Stars'}
+        if value.startswith('🎯 '):
+            game = get_active_game(update.from_user.id)
+            if game and str(game[0]).startswith(('ng_', 'wg_')):
+                return str(game[0])[3:]
         if value and not value.startswith('/') and value not in safe_menus:
             try:
                 game=get_active_game(update.from_user.id)
@@ -2104,7 +2533,7 @@ def game_mune(user_id=None):
     buttons=[]
     for key,(name,payload) in _FEATURE_CATALOG.items():
         enabled=_feature_enabled(key)
-        label=name if enabled else ('🧪 '+name if staff else '🔒 '+name)
+        label=name if enabled else '🔒 '+name
         callback=payload if enabled or staff else 'feat_locked:'+key
         buttons.append(types.InlineKeyboardButton(label,callback_data=callback))
     for start in range(0,len(buttons),2):
@@ -2120,7 +2549,7 @@ def game_mune_reply(user_id=None):
     for key,(name,_) in _FEATURE_CATALOG.items():
         enabled=_feature_enabled(key)
         # Reply-кнопка сотрудника должна совпадать с текстовым обработчиком игры.
-        label=name if enabled or staff else '🔒 '+name
+        label=name if enabled else '🔒 '+name
         buttons.append(types.KeyboardButton(label))
     for start in range(0,len(buttons),2):
         kb.row(*buttons[start:start+2])
@@ -2132,10 +2561,11 @@ def game_menu_markup(user_id):
     kb_type, _, _ = get_user_settings(user_id)
     return game_mune_reply(user_id) if kb_type == 'reply' else game_mune(user_id)
 
-def game_action_reply(action=None):
+def game_action_reply(action=None, board=None):
     markup = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
     if action == "ttt":
-        buttons = [types.KeyboardButton(f"🎁 {i}") for i in range(1, 10)]
+        board = board or '0' * 9
+        buttons = [types.KeyboardButton(str(i) if board[i-1] == '0' else f"{'❌' if board[i-1] == '1' else '⭕'} {i}") for i in range(1, 10)]
         markup.row(buttons[0], buttons[1], buttons[2])
         markup.row(buttons[3], buttons[4], buttons[5])
         markup.row(buttons[6], buttons[7], buttons[8])
@@ -2581,14 +3011,10 @@ def start_bot(message):
         bot.reply_to(message, f"🚫 Вы заблокированы!\nПричина: {reason}")
         return
 
-    create_user(user_id, username, first_name)
-    try:
-        openbot.create_id(user_id, first_name)
-        openbot.register_bot_activity(user_id, "Random_bot")
-    except Exception:
-        logging.getLogger("random_bot.start").exception(
-            "Ошибка синхронизации Openbot ID для user_id=%s", user_id
-        )
+    _launch_register_user(message.from_user)
+
+    # После регистрации переносим глобальную роль в локальный профиль.
+    sync_global_status(user_id)
 
     # Проверяем, какой тип клавиатуры выбрал пользователь
     kb_type = get_user_settings(user_id)[0]
@@ -3967,6 +4393,8 @@ def _tech_area_for_update(update):
                  '❄️ 25 снежинок — 50 ⭐', '⭐ Прокачать до 20 уровня — 150 ⭐'} or (
                  value.startswith('🏆 ') and value.endswith(' 🪙')):
         return 'shop'
+    if value.startswith('🎯 '):
+        return 'games'
     if value in {'❄️ Зимние игры', '🔑 Тайна ледяного сундука', '🏔 Снежная экспедиция',
                  '🔎 Снежный детектив', '🧸 Мастерская игрушек', '🎁 Подарки с риском',
                  '❌⭕ Крестики-нолики', '🧠 Снежная память', '🔐 Ледяной сейф', '🧩 Зимние загадки', '❌⭕ 🟢 Лёгкий', '❌⭕ 🟡 Средний', '❌⭕ 🔴 Сложный'} or value.startswith((
@@ -4047,19 +4475,45 @@ def _launch_claimed(uid):
     row=conn.execute('SELECT 1 FROM winter_launch_gifts WHERE user_id=?',(uid,)).fetchone()
     return bool(row)
 
-def _launch_staff(uid):
+def _launch_register_user(user):
+    """Регистрирует /start до заставки; сбой API не мешает локальному профилю."""
+    uid = user.id
+    name = getattr(user, 'first_name', None) or 'Игрок'
+    username = getattr(user, 'username', None)
     try:
-        info=openbot.get_user(uid)
-        return isinstance(info,dict) and info.get('exists') and str(info.get('status','')).lower() in ('owner','developer','tester','admin')
+        create_user(uid, username, name)
     except Exception:
-        return False
+        logging.getLogger('random_bot.launch').exception(
+            'Не удалось создать локальный профиль для %s', uid)
+    try:
+        info = openbot.get_user(uid)
+        if not isinstance(info, dict) or not info.get('exists'):
+            openbot.create_id(uid, name)
+        openbot.register_bot_activity(uid, 'Random_bot')
+        sync_global_status(uid)
+    except Exception:
+        logging.getLogger('random_bot.launch').exception(
+            'Не удалось зарегистрировать Openbot ID для %s', uid)
+
+
+def _launch_role(uid):
+    """Авторитетная роль от Openbot API, без вывода прав из локального уровня."""
+    try:
+        info = openbot.get_user(uid)
+        if isinstance(info, dict) and info.get('exists'):
+            return str(info.get('status') or 'user').strip().lower()
+    except Exception:
+        logging.getLogger('random_bot.launch').warning(
+            'Не удалось проверить роль Openbot ID для %s', uid)
+    return 'user'  # Не выдаём административные права при недоступном API.
+
+
+def _launch_staff(uid):
+    return _launch_role(uid) in {'owner', 'developer', 'tester', 'admin'}
+
 
 def _launch_admin(uid):
-    try:
-        info=openbot.get_user(uid)
-        return isinstance(info,dict) and info.get('exists') and str(info.get('status','')).lower() in ('owner','developer','admin')
-    except Exception:
-        return False
+    return _launch_role(uid) in {'owner', 'developer', 'admin'}
 
 def _launch_text():
     remaining = max(0, int((_LAUNCH_DATE-datetime.now(_LAUNCH_TZ)).total_seconds()))
@@ -4233,11 +4687,14 @@ class WinterLaunchMiddleware(BaseMiddleware):
         user=getattr(update,'from_user',None)
         if not user or getattr(update,'successful_payment',None) is not None:
             return None
-        if _launch_staff(user.id):
-            return None
         is_callback=hasattr(update,'data')
         value=(update.data or '') if is_callback else (getattr(update,'text','') or '').strip()
         cmd=value.split(maxsplit=1)[0].split('@')[0].lower() if value.startswith('/') else ''
+        # Второй middleware тоже обязан регистрировать /start ДО отмены обработки.
+        if not is_callback and cmd == '/start' and update.chat.type == 'private':
+            _launch_register_user(user)
+        if _launch_staff(user.id):
+            return None
         if is_callback and (value.startswith('launch:') or value == 'reply:to_inline'):
             return None
         if cmd in ('/ban_info','/appeal','/support'):
@@ -4940,11 +5397,21 @@ def winter_feature_locked_callback(call):
     if payload.startswith('wg:'):
         mode=key
         state=_wg_start(call.from_user.id,call.message.chat.id,mode)
+        if get_user_settings(call.from_user.id)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            return _reply_game_show(call.from_user.id, call.message.chat.id)
         return _safe_edit(call,_wg_view(mode,state),_wg_keyboard(mode,state))
     if key=='ttt':
+        if get_user_settings(call.from_user.id)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            return bot.send_message(call.message.chat.id, '❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>',
+                                    reply_markup=ttt_level_markup(reply=True), parse_mode='HTML')
         return _safe_edit(call,'❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\n\nВыбери сложность ИИ:',ttt_level_markup())
     # Новые игры используют исходные callback-имена. Не создаём второй обработчик игрового состояния.
     _ng_start(call.from_user.id,call.message.chat.id,key)
+    if get_user_settings(call.from_user.id)[0] == 'reply':
+        _reply_clear_old_inline(call)
+        return _reply_game_show(call.from_user.id, call.message.chat.id)
     text,kb=_ng_render(call.from_user.id)
     return _safe_edit(call,text,kb)
 
@@ -5060,6 +5527,10 @@ def winter_games_callback(call):
         return bot.answer_callback_query(call.id,'🔒 ' + _wg_reason(mode),show_alert=True)
     if action == 'start':
         state=_wg_start(uid,call.message.chat.id,mode)
+        if get_user_settings(uid)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            bot.answer_callback_query(call.id)
+            return _reply_game_show(uid, call.message.chat.id)
         bot.edit_message_text(_wg_view(mode,state),chat_id=call.message.chat.id,
                               message_id=call.message.message_id,reply_markup=_wg_keyboard(mode,state),parse_mode='HTML')
         return bot.answer_callback_query(call.id)
@@ -5119,6 +5590,212 @@ def winter_games_callback(call):
                           message_id=call.message.message_id,reply_markup=_wg_keyboard(mode,state),parse_mode='HTML')
     bot.answer_callback_query(call.id)
 
+# ===== Полноценная Reply-клавиатура для восьми зимних игр =====
+# Отдельное меню и состояние игр уже сохраняются в active_games SQLite.
+# В каждый ход кладём только актуальные варианты в нижнюю клавиатуру.
+def _reply_game_actions(markup):
+    """Все игровые варианты — в нижней Reply-клавиатуре, не в сообщении.
+
+    Для одинаковых скрытых карточек оставляем номера клеток, для использованных
+    чисел — метки. Иначе Reply-кнопки с одинаковыми названиями нельзя различить.
+    """
+    keyboard = types.ReplyKeyboardMarkup(row_width=3, resize_keyboard=True)
+    mapping = {}
+    for row in markup.inline_keyboard:
+        buttons = []
+        for item in row:
+            data = str(item.callback_data or '')
+            if not data or data == 'game':
+                continue
+            label = str(item.text or '').strip()
+            if data.startswith('wg:memory:pick:'):
+                position = data.rsplit(':', 1)[-1]
+                label = f'{label} {int(position) + 1}'
+            elif data.startswith('wg:safe:pick:'):
+                number = data.rsplit(':', 1)[-1]
+                label = f'✅ {number}' if label == '•' else number
+            if not label:
+                continue
+            # У Reply нет callback_data — различаем совпадающие названия текстом.
+            original = label[:60]
+            label = original
+            serial = 2
+            while label in mapping:
+                label = f'{original[:53]} · {serial}'
+                serial += 1
+            mapping[label] = data
+            buttons.append(types.KeyboardButton(label))
+        if buttons:
+            keyboard.row(*buttons)
+    keyboard.add(types.KeyboardButton('🛑 Выйти из игры'))
+    return keyboard, mapping
+
+
+def _reply_game_show(uid, chat_id, text=None):
+    game = get_active_game(uid)
+    if not game:
+        return bot.send_message(chat_id, text or '🎮 Выбери игру:',
+                                reply_markup=game_mune_reply(uid), parse_mode='HTML')
+    game_type = str(game[0] or '')
+    if game_type.startswith('ng_'):
+        text_game, inline = _ng_render(uid)
+    elif game_type.startswith('wg_'):
+        mode, state = _wg_state(uid)
+        if not mode or not state:
+            return bot.send_message(chat_id, 'Игра закончена.', reply_markup=game_mune_reply(uid))
+        text_game, inline = _wg_view(mode, state), _wg_keyboard(mode, state)
+    else:
+        return bot.send_message(chat_id, 'Игра не найдена.', reply_markup=game_mune_reply(uid))
+    keyboard, _ = _reply_game_actions(inline)
+    return bot.send_message(chat_id, text if text is not None else text_game,
+                            reply_markup=keyboard, parse_mode='HTML')
+
+
+def _reply_game_choice(uid, label):
+    """По тексту нижней кнопки находит актуальный игровой ход."""
+    active, state = _ng_state(uid)
+    if active and state:
+        _, markup = _ng_render(uid)
+    else:
+        active, state = _wg_state(uid)
+        if not active or not state:
+            return None
+        markup = _wg_keyboard(active, state)
+    _, mapping = _reply_game_actions(markup)
+    return mapping.get(label)
+
+
+def _reply_game_finish(uid, cid, text):
+    delete_active_game(uid)
+    return bot.send_message(cid, text, reply_markup=game_mune_reply(uid), parse_mode='HTML')
+
+
+def _reply_game_dispatch(message):
+    uid, cid = message.from_user.id, message.chat.id
+    data = _reply_game_choice(uid, message.text)
+    if not data:
+        return _reply_game_show(uid, cid,
+                                '⏳ Старая кнопка. Выбери один из текущих ответов.')
+    if data.startswith('ng:'):
+        parts = data.split(':', 3)
+        if len(parts) != 4:
+            return
+        _, mode, token, action = parts
+        active, st = _ng_state(uid)
+        if active != mode or not st or token != st.get('token'):
+            return bot.send_message(cid, '⏳ Эта кнопка устарела.', reply_markup=game_mune_reply(uid))
+        with _NG_LOCK:
+            try:
+                finished, won, extra = _ng_step(uid, mode, st, action)
+            except ValueError as exc:
+                return _reply_game_show(uid, cid, '❌ ' + html.escape(str(exc)))
+            if finished:
+                result, _ = _ng_finish(uid, mode, won, extra)
+                return bot.send_message(cid, result, reply_markup=game_mune_reply(uid), parse_mode='HTML')
+        return _reply_game_show(uid, cid)
+    if not data.startswith('wg:'):
+        return
+    parts = data.split(':')
+    if len(parts) < 4:
+        return
+    _, mode, action, *values = parts
+    active, state = _wg_state(uid)
+    if active != mode or not state or action != 'pick':
+        return bot.send_message(cid, '⏳ Партия устарела.', reply_markup=game_mune_reply(uid))
+    try:
+        pos = int(values[0])
+    except (ValueError, IndexError):
+        return
+    detail = ''
+    if mode == 'memory':
+        if pos not in range(6):
+            return
+        state['miss'] = []
+        if pos in state['matched'] or pos == state['first']:
+            return _reply_game_show(uid, cid, 'Выбери другую карточку.')
+        if state['first'] is None:
+            state['first'] = pos
+        else:
+            first = state['first']
+            state['first'] = None
+            state['turns'] += 1
+            if state['cards'][first] == state['cards'][pos]:
+                state['matched'].extend((first, pos))
+                detail = '✅ Пара найдена!'
+            else:
+                state['miss'] = [first, pos]
+                detail = 'Не совпало. Карточки закроются на следующем ходу.'
+        if len(state['matched']) == 6:
+            return _reply_game_finish(uid, cid, _wg_reward(uid, mode))
+        if state['turns'] >= 8:
+            return _reply_game_finish(uid, cid, '❄️ Попытки закончились. Попробуй ещё раз.')
+    elif mode == 'safe':
+        if pos not in range(1, 17) or pos in state['used']:
+            return _reply_game_show(uid, cid, 'Это число уже было. Выбери другое.')
+        state['tries'] += 1
+        state['used'].append(pos)
+        if pos == state['secret']:
+            return _reply_game_finish(uid, cid, _wg_reward(uid, mode))
+        if state['tries'] >= 5:
+            return _reply_game_finish(uid, cid, f'❄️ Попытки закончились. Код был: {state["secret"]}')
+        state['hint'] = '⬆️ Больше!' if pos < state['secret'] else '⬇️ Меньше!'
+    elif mode == 'quiz':
+        if len(values) != 2:
+            return
+        try:
+            choice = int(values[1])
+        except ValueError:
+            return
+        if pos != state['step'] or choice not in (0, 1, 2):
+            return _reply_game_show(uid, cid, '⏳ Старый вопрос.')
+        question = _WG_QUIZ[state['questions'][pos]]
+        if choice == question[2]:
+            state['correct'] += 1
+            detail = '✅ Верно!'
+        else:
+            state['lives'] -= 1
+            detail = '❌ Неверно.'
+        state['step'] += 1
+        if state['lives'] <= 0 or state['step'] >= 3:
+            won = state['correct'] >= 2 and state['lives'] > 0
+            result = _wg_reward(uid, mode) if won else '❄️ Игра закончена. Попробуй ещё раз!'
+            return _reply_game_finish(uid, cid, result + f'\nПравильных ответов: {state["correct"]}/3')
+    else:
+        return
+    _wg_save(uid, mode, state)
+    return _reply_game_show(uid, cid, _wg_view(mode, state, detail))
+
+
+def _reply_current_game_button(message):
+    """Принимаем только текст актуальной кнопки активной Reply-игры."""
+    if not (message.text and not message.text.startswith('/')):
+        return False
+    try:
+        if get_user_settings(message.from_user.id)[0] != 'reply':
+            return False
+        return _reply_game_choice(message.from_user.id, message.text) is not None
+    except Exception:
+        logging.getLogger('random_bot.reply').exception('Ошибка чтения игровой клавиатуры')
+        return False
+
+
+@bot.message_handler(func=_reply_current_game_button)
+def reply_winter_game_buttons(message):
+    if _reply_reject_message(message):
+        return
+    return _reply_game_dispatch(message)
+
+
+@bot.message_handler(func=lambda m: (m.text or '').startswith('🎯 '))
+def reply_old_game_buttons(message):
+    """Старые кнопки предыдущей версии не используют устаревшие ответы."""
+    if _reply_reject_message(message):
+        return
+    if get_user_settings(message.from_user.id)[0] == 'reply':
+        return _reply_game_show(message.from_user.id, message.chat.id,
+                                '🔄 Клавиатура игры обновлена.')
+
+
 @bot.message_handler(func=lambda m: (m.text or '').startswith('🔒 ') and
                      (m.text or '')[2:].replace(' — скоро','') in
                      {title for title,_ in _FEATURE_CATALOG.values()})
@@ -5131,15 +5808,13 @@ def winter_locked_reply(message):
             return bot.reply_to(message,_feature_closed_text(key))
         if key=='ttt':
             return bot.send_message(message.chat.id,
-                '❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\n\nВыбери сложность ИИ:',
+                '❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>',
                 reply_markup=ttt_level_markup(reply=True),parse_mode='HTML')
         if key in _WG_NAMES:
             state=_wg_start(uid,message.chat.id,key)
-            return bot.send_message(message.chat.id,_wg_view(key,state),
-                                    reply_markup=_wg_keyboard(key,state),parse_mode='HTML')
+            return _reply_game_show(uid, message.chat.id)
         _ng_start(uid,message.chat.id,key)
-        text,kb=_ng_render(uid)
-        return bot.send_message(message.chat.id,text,reply_markup=kb,parse_mode='HTML')
+        return _reply_game_show(uid, message.chat.id)
 
 # Reply-пользователи открывают те же Inline-игры внутри сообщения.
 @bot.message_handler(func=lambda m: (m.text or '') == '🎲 Рандом-мир')
@@ -5155,7 +5830,7 @@ def winter_games_reply(message):
     if not _wg_enabled(mode) and not _launch_staff(message.from_user.id):
         return bot.reply_to(message,'🔒 ' + _wg_reason(mode))
     state=_wg_start(message.from_user.id,message.chat.id,mode)
-    bot.send_message(message.chat.id,_wg_view(mode,state),reply_markup=_wg_keyboard(mode,state),parse_mode='HTML')
+    return _reply_game_show(message.from_user.id, message.chat.id)
 
 
 
@@ -5389,6 +6064,15 @@ def _ng_callback_impl(call):
     else:
         _ng_show(uid,call.message.chat.id,call.message.message_id)
     bot.answer_callback_query(call.id)
+
+def _reply_clear_old_inline(call):
+    try:
+        bot.edit_message_reply_markup(
+            chat_id=call.message.chat.id, message_id=call.message.message_id,
+            reply_markup=None)
+    except apihelper.ApiTelegramException:
+        pass
+
 
 # =========== Обновленный Обработчик кнопок =============
 @bot.callback_query_handler(func=lambda call: True)
@@ -5826,59 +6510,35 @@ def handle_callback(call):
         bot.answer_callback_query(call.id)
 
     elif call.data == 'toggle_kb':
+        # /reply_off restricts only regular users while it is enabled.
         if _reply_off_enabled() and _reply_regular_user(user_id):
-            # Игрок уже на Inline и нажал переключение в настройках.
-            # Не предлагаем повторно переключаться на Inline: только возврат в меню.
-            keyboard = types.InlineKeyboardMarkup()
-            keyboard.add(types.InlineKeyboardButton('🏠 Главное меню', callback_data='back'))
-            bot.answer_callback_query(call.id)
-            try:
-                return bot.edit_message_text(
-                    _REPLY_EMERGENCY_MESSAGE,
-                    chat_id=cid,
-                    message_id=mid,
-                    reply_markup=keyboard,
-                    parse_mode='HTML',
-                )
-            except apihelper.ApiTelegramException as exc:
-                if 'message is not modified' in str(exc).lower():
-                    return
-                raise
+            bot.answer_callback_query(call.id, '🚨 Reply временно отключена', show_alert=True)
+            return
 
-            toggle_user_setting(user_id, 'kb_type')
-            kb_type, _, _ = get_user_settings(user_id)
-    
-            if kb_type == 'reply':
-                # 1. Если переключили на Reply:
-                # Убираем Inline-клавиатуру у текущего сообщения и информируем
-                bot.edit_message_text(
-                    chat_id=user_id,
-                    message_id=call.message.message_id,
-                    text="⌨ Вы переключились на **обычные кнопки** снизу!",
-                    parse_mode="Markdown"
-                )
-            # Отправляем Reply-клавиатуру новым сообщением
-                bot.send_message(
-                 user_id,
-                "Настройки обновлены:",
-                reply_markup=settings_menu_reply(user_id))
-            else:
-                # 2. Если переключили обратно на Inline:
-                # Сначала убираем снизу Reply-клавиатуру
-                    bot.send_message(
-                        user_id,
-                    "⌨ Переключено на **Inline-кнопки**!",
-                    reply_markup=types.ReplyKeyboardRemove(),
-                    parse_mode="Markdown"
-                )
-                
-                # Обновляем Inline-кнопки под исходным сообщением
-                    bot.edit_message_reply_markup(
-                        chat_id=user_id,
-                        message_id=call.message.message_id,
-                        reply_markup=settings_menu(user_id))
-       
-            bot.answer_callback_query(call.id, "Вид кнопок изменен!")
+        new_type = toggle_user_setting(user_id, 'kb_type')
+        if new_type == 'reply':
+            # Inline message cannot attach ReplyKeyboardMarkup: send a new message.
+            bot.edit_message_text(
+                '⌨ <b>Переключено на Reply-кнопки!</b>',
+                chat_id=cid, message_id=mid, parse_mode='HTML'
+            )
+            bot.send_message(
+                cid,
+                '✅ Reply-клавиатура включена. Выбери раздел:',
+                reply_markup=main_mune_reply()
+            )
+        else:
+            # Remove the bottom Telegram keyboard before showing Inline menu.
+            bot.send_message(
+                cid, '✅ Reply-клавиатура отключена.',
+                reply_markup=types.ReplyKeyboardRemove()
+            )
+            bot.edit_message_text(
+                '⌨ <b>Переключено на Inline-кнопки!</b>',
+                chat_id=cid, message_id=mid,
+                reply_markup=main_mune(), parse_mode='HTML'
+            )
+        bot.answer_callback_query(call.id, '✅ Вид кнопок изменён')
 
     elif call.data == 'toggle_notif':
         toggle_user_setting(user_id, 'notifications')
@@ -5940,7 +6600,13 @@ def handle_callback(call):
     # ===== Новый игры и обнова =====
     if call.data == 'game' or call.data == 'back_to_games':
         delete_active_game(user_id)
-        bot.edit_message_text("🔮 <b>Выберите зимнюю игру:</b>", chat_id=cid, message_id=mid, reply_markup=game_mune(user_id), parse_mode="HTML")
+        if get_user_settings(user_id)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            bot.answer_callback_query(call.id)
+            return bot.send_message(cid, '🎮 <b>СНЕЖНЫЕ ИГРЫ</b>',
+                                    reply_markup=game_mune_reply(user_id), parse_mode='HTML')
+        bot.edit_message_text('🔮 <b>Выберите зимнюю игру:</b>', chat_id=cid,
+                              message_id=mid, reply_markup=game_mune(user_id), parse_mode='HTML')
         bot.answer_callback_query(call.id)
 
     # Пять новых игр: старые callback-имена открывают новые механики.
@@ -5948,6 +6614,9 @@ def handle_callback(call):
         mode = call.data[5:]
         _ng_start(user_id, cid, mode)
         bot.answer_callback_query(call.id)
+        if get_user_settings(user_id)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            return _reply_game_show(user_id, cid)
         _ng_show(user_id, cid, mid)
 
     # Кнопки старых игр больше не начисляют призы.
@@ -5957,6 +6626,11 @@ def handle_callback(call):
     # Крестики-нолики — выбор сложности и ИИ
     elif call.data == 'game_ttt':
         delete_active_game(user_id)
+        if get_user_settings(user_id)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            bot.answer_callback_query(call.id)
+            return bot.send_message(cid, '❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>',
+                                    reply_markup=ttt_level_markup(reply=True), parse_mode='HTML')
         bot.edit_message_text(
             '❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\n\nВыбери сложность ИИ:',
             chat_id=cid, message_id=mid, reply_markup=ttt_level_markup(), parse_mode='HTML')
@@ -5967,6 +6641,12 @@ def handle_callback(call):
         if level not in _TTT_LEVELS:
             return bot.answer_callback_query(call.id, 'Неизвестная сложность', show_alert=True)
         ttt_start(user_id, cid, level)
+        if get_user_settings(user_id)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            bot.answer_callback_query(call.id)
+            return bot.send_message(cid,
+                                    f'❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\nИИ: {_TTT_LEVELS[level]}\nТвой ход: ❌',
+                                    reply_markup=game_action_reply('ttt', '0' * 9), parse_mode='HTML')
         bot.edit_message_text(
             f'❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\nИИ: {_TTT_LEVELS[level]}\n\nТвой ход: ❌',
             chat_id=cid, message_id=mid, reply_markup=build_ttt_keyboard('0' * 9), parse_mode='HTML')
@@ -5983,6 +6663,12 @@ def handle_callback(call):
         result, board, notice = ttt_play(user_id, pos)
         if result == 'invalid':
             return bot.answer_callback_query(call.id, notice[:190], show_alert=True)
+        if get_user_settings(user_id)[0] == 'reply':
+            _reply_clear_old_inline(call)
+            bot.answer_callback_query(call.id)
+            return bot.send_message(cid, notice, parse_mode='HTML',
+                                    reply_markup=(game_action_reply('ttt', board)
+                                                  if result == 'playing' else game_mune_reply(user_id)))
         markup = build_ttt_keyboard(board, finished=(result == 'done'))
         if result == 'done':
             markup.add(types.InlineKeyboardButton('🔄 Играть снова', callback_data='game_ttt'),
@@ -6118,7 +6804,7 @@ def handle_all_reply_menus(message):
 
     if text == "❄️ Зимние игры":
         delete_active_game(uid)
-        bot.send_message(chat_id, "🎮 <b>СНЕЖНЫЕ ИГРЫ</b>\n━━━━━━━━━━━━━━━━━━\n\nВыбери игру:", reply_markup=game_mune_reply(uid), parse_mode="HTML")
+        bot.send_message(chat_id, "🎮 <b>СНЕЖНЫЕ ИГРЫ</b>", reply_markup=game_mune_reply(uid), parse_mode="HTML")
         return
 
     if text == "👤 Профиль":
@@ -6495,12 +7181,18 @@ def handle_all_reply_menus(message):
     }
     if text in old_games:
         mode = old_games[text]
+        if not _feature_enabled(mode) and not _launch_staff(uid):
+            return bot.send_message(chat_id, _feature_closed_text(mode),
+                                    reply_markup=game_mune_reply(uid))
         _ng_start(uid, chat_id, mode)
-        bot.send_message(chat_id, _ng_render(uid)[0], reply_markup=_ng_render(uid)[1], parse_mode='HTML')
+        _reply_game_show(uid, chat_id)
         return
     if text == '❌⭕ Крестики-нолики':
+        if not _feature_enabled('ttt') and not _launch_staff(uid):
+            return bot.send_message(chat_id, _feature_closed_text('ttt'),
+                                    reply_markup=game_mune_reply(uid))
         delete_active_game(uid)
-        bot.send_message(chat_id, '❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\n\nВыбери сложность ИИ:',
+        bot.send_message(chat_id, '❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>',
                          parse_mode='HTML', reply_markup=ttt_level_markup(reply=True))
         return
 
@@ -6513,11 +7205,13 @@ def ttt_reply_level(message):
         return
     level = next(k for k, title in _TTT_LEVELS.items() if message.text == f'❌⭕ {title}')
     uid = message.from_user.id
+    if not _feature_enabled('ttt') and not _launch_staff(uid):
+        return bot.send_message(message.chat.id, _feature_closed_text('ttt'),
+                                reply_markup=game_mune_reply(uid))
     ttt_start(uid, message.chat.id, level)
     bot.send_message(message.chat.id,
-                     f'❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\nИИ: {_TTT_LEVELS[level]}\n\n'
-                     + ttt_board_text('0' * 9) + '\n\nВыбери клетку 1–9:',
-                     parse_mode='HTML', reply_markup=game_action_reply('ttt'))
+                     f'❌⭕ <b>КРЕСТИКИ-НОЛИКИ</b>\nИИ: {_TTT_LEVELS[level]}\nТвой ход: ❌',
+                     parse_mode='HTML', reply_markup=game_action_reply('ttt', '0' * 9))
 
 
 # ============ REPLY-ДЕЙСТВИЯ ИГР ============
@@ -6527,6 +7221,7 @@ def ttt_reply_level(message):
     "🧪 Шар 1", "🧪 Шар 2", "🧪 Шар 3",
     "🎁 Подарок 1", "🎁 Подарок 2", "🎁 Подарок 3", "🎁 Подарок 4", "🎁 Подарок 5",
     "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    *(f"{symbol} {i}" for symbol in ("❌", "⭕") for i in range(1, 10)),
     "⬅ Игры"
 })
 def handle_reply_game_actions(message):
@@ -6540,7 +7235,7 @@ def handle_reply_game_actions(message):
 
     if text == "⬅ Игры":
         delete_active_game(uid)
-        bot.send_message(chat_id, "🎮 <b>НОВЫЙ ГОДСКИЕ ИГРЫ</b>\n\nВыбери игру:", reply_markup=game_mune_reply(uid), parse_mode="HTML")
+        bot.send_message(chat_id, "🎮 <b>СНЕЖНЫЕ ИГРЫ</b>", reply_markup=game_mune_reply(uid), parse_mode="HTML")
         return
 
     if text == "🛑 Выйти из игры":
@@ -6554,21 +7249,22 @@ def handle_reply_game_actions(message):
 
     game_type = game[0]
 
-    if game_type == 'ttt' and text.strip() in {str(i) for i in range(1, 10)}:
-        try:
-            pos = int(text.strip()) - 1
-        except (ValueError, IndexError):
-            return bot.send_message(chat_id, '❌ Неверная клетка.')
+    if game_type == 'ttt' and (text.strip() in {str(i) for i in range(1, 10)} or
+                               re.fullmatch(r'[❌⭕] [1-9]', text.strip())):
+        pos = int(text.strip()[-1]) - 1
+        if not _feature_enabled('ttt') and not _launch_staff(uid):
+            return bot.send_message(chat_id, _feature_closed_text('ttt'),
+                                    reply_markup=game_mune_reply(uid))
+        if text.startswith(('❌ ', '⭕ ')):
+            current = game[3] if game[3] else '0' * 9
+            return bot.send_message(chat_id, 'ℹ️ Эта клетка уже занята.',
+                                    reply_markup=game_action_reply('ttt', current))
         result, board, notice = ttt_play(uid, pos)
         if result == 'invalid':
-            bot.send_message(chat_id, f'❌ {notice}', reply_markup=game_action_reply('ttt'))
+            bot.send_message(chat_id, f'❌ {notice}', reply_markup=game_action_reply('ttt', get_active_game(uid)[3] if get_active_game(uid) else '0' * 9))
             return
-        if result == 'playing':
-            notice += '\n\n' + ttt_board_text(board)
-            keyboard = game_action_reply('ttt')
-        else:
-            notice += '\n\n' + ttt_board_text(board)
-            keyboard = game_mune_reply(uid)
+        # Поле целиком в нижней Reply-клавиатуре: не дублируем его в чате.
+        keyboard = game_action_reply('ttt', board) if result == 'playing' else game_mune_reply(uid)
         bot.send_message(chat_id, notice, parse_mode='HTML', reply_markup=keyboard)
         return
 

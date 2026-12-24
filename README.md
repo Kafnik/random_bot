@@ -148,17 +148,4 @@
 
 ---
 
-<div align="center">
-
-## Mentral.dev Studio >_
-
-**Code. Create. Innovate.**
-
-Independent Software Development Studio
-
-[GitHub Organization](https://github.com/Mentral-dev) ·
-[Random Bot](https://github.com/Mentral-dev/random_bot) ·
-[Mentral API](https://github.com/Mentral-dev/mentral-api) ·
-[Master Bot](https://github.com/Mentral-dev/master_bot)
-
 </div>

@@ -19,6 +19,18 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import threading
 from telebot import types
+# Загружаем настройки до первого импорта модуля зимней базы.
+_CONFIG_DIR = Path(__file__).resolve().parent
+_ENV_FILE = _CONFIG_DIR / "bot.env"
+if _ENV_FILE.is_file():
+    from dotenv import load_dotenv
+    load_dotenv(_ENV_FILE, encoding="utf-8-sig", override=False)
+
+_missing = [k for k in ("BOT_TOKEN", "MENTRAL_API_URL", "MENTRAL_API_KEY",
+                        "DATABASE_PATH", "RANDOM_WINTER_DB") if not os.getenv(k, "").strip()]
+if _missing:
+    raise RuntimeError(f"Проверьте {_ENV_FILE} и переменные окружения. Не заданы: " + ", ".join(_missing))
+
 import newyear_random_db as winter_db
 from telebot.handler_backends import BaseMiddleware, CancelUpdate
 from mentral_api import ROLE # отдельная база события Random Bot (файл newyear_random_db.py): все её изменения идут только через этот модуль
@@ -27,7 +39,7 @@ from mentral_api import ROLE # отдельная база события Random
 # ======= Настройка ======
 DB_NAME = os.environ["DATABASE_PATH"]
 WINTER_DB_NAME = os.environ["RANDOM_WINTER_DB"]
-DEVELOPER_CHAT_ID = 1234567890
+DEVELOPER_CHAT_ID = 6265920670
 # ========================
 TOKEN = os.environ["BOT_TOKEN"]
 MENTRAL_API_KEY = os.environ["MENTRAL_API_KEY"]
@@ -1575,7 +1587,6 @@ def main_mune():
     markup.add(types.InlineKeyboardButton("🏆 Мои титулы", callback_data="winter_titles"),
                types.InlineKeyboardButton("📊 Лидеры", callback_data="winter_leaders"))
     markup.add(types.InlineKeyboardButton("📅 Календарь декабря", callback_data="dec_cal_open"))
-    markup.add(types.InlineKeyboardButton('🎂 День рождения Mentral.dev >_', callback_data='birthday:open'))
     return markup
 
 def main_mune_reply():
@@ -1586,432 +1597,118 @@ def main_mune_reply():
     markup.row(types.KeyboardButton("🏪 Рынок"), types.KeyboardButton("⚙️ Настройки"))
     markup.row(types.KeyboardButton("🏆 Мои титулы"), types.KeyboardButton("📊 Лидеры"))
     markup.add(types.KeyboardButton("📅 Календарь декабря"))
-    markup.add(types.KeyboardButton('🎂 День рождения Mentral.dev >_'))
     return markup
 
 
 
-# ============= 🎂 ДЕНЬ РОЖДЕНИЯ Mentral.dev >_ — 1 ГОД =============
-# Отдельное мероприятие: 27.12.2026–03.01.2027 (МСК).
-# До открытия сотрудники тестируют мини-игры БЕЗ реальных наград.
-from datetime import datetime as _birthday_datetime
-from zoneinfo import ZoneInfo as _birthday_ZoneInfo
-from datetime import timedelta as _birthday_timedelta
-import secrets as _birthday_secrets
-import threading as _birthday_threading
-
-_BIRTHDAY_TZ = _birthday_ZoneInfo('Europe/Moscow')
-_BIRTHDAY_START = _birthday_datetime(2026, 12, 27, 0, 0, tzinfo=_BIRTHDAY_TZ)
-_BIRTHDAY_END = _birthday_datetime(2027, 1, 4, 0, 0, tzinfo=_BIRTHDAY_TZ)
-_BIRTHDAY_TITLE_KEY = 'birthday_first_year'
-PROFILE_TITLES[_BIRTHDAY_TITLE_KEY] = '🎂 С нами с первого года'
-_BIRTHDAY_LOCK = _birthday_threading.RLock()
-_BIRTHDAY_GAMES = {
-    'balloons': '🎈 Лопни шарик',
-    'cake': '🎂 Собери торт',
-    'surprise': '🎁 Тайный подарок',
-}
+# 1.7.2 — ранее полученные титулы остаются в инвентаре.
+PROFILE_TITLES['birthday_first_year'] = '🎂 С нами с первого года'
 
 
-def _birthday_staff(uid):
-    return random_role(uid) in {'owner','developer','admin','tester'}
+@bot.callback_query_handler(func=lambda c: (c.data or '').startswith(('birthday:', 'bday:', 'holiday_birthday')))
+def retired_event_callback(call):
+    bot.answer_callback_query(call.id, 'Праздник завершён. Открой /start для обновления меню.')
 
 
-def _birthday_now():
-    return _birthday_datetime.now(_BIRTHDAY_TZ)
-
-
-def _birthday_splash_enabled():
-    """Отдельный переключатель заставки дня рождения; не меняет дату и награды."""
-    with sqlite3.connect(DB_NAME, timeout=15) as db:
-        db.execute('CREATE TABLE IF NOT EXISTS system_settings (key TEXT PRIMARY KEY, value TEXT)')
-        row = db.execute("SELECT value FROM system_settings WHERE key='birthday_splash'").fetchone()
-    return row is None or row[0] == '1'
-
-
-def _birthday_set_splash(enabled):
-    with sqlite3.connect(DB_NAME, timeout=15) as db:
-        db.execute("INSERT INTO system_settings(key,value) VALUES('birthday_splash',?) "
-                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                   ('1' if enabled else '0',))
-
-
-def _birthday_active():
-    return _BIRTHDAY_START <= _birthday_now() < _BIRTHDAY_END
-
-
-def _birthday_init():
-    with sqlite3.connect(DB_NAME, timeout=15) as db:
-        db.execute('CREATE TABLE IF NOT EXISTS birthday_gifts ('
-                   'user_id INTEGER PRIMARY KEY, claimed_at TEXT NOT NULL)')
-        db.execute('CREATE TABLE IF NOT EXISTS birthday_game_rewards ('
-                   'user_id INTEGER NOT NULL, day TEXT NOT NULL, '
-                   'game TEXT NOT NULL, claimed_at TEXT NOT NULL, '
-                   'PRIMARY KEY(user_id, day, game))')
-        db.execute('CREATE TABLE IF NOT EXISTS birthday_sessions ('
-                   'user_id INTEGER PRIMARY KEY, mode TEXT NOT NULL, '
-                   'step INTEGER NOT NULL DEFAULT 0, correct INTEGER NOT NULL DEFAULT 0, '
-                   'nonce TEXT NOT NULL, test INTEGER NOT NULL DEFAULT 0)')
-
-
-_birthday_init()
-
-
-def _birthday_event_db():
-    return Path(__file__).resolve().parent / WINTER_DB_NAME
-
-
-def _birthday_claim(uid):
-    """Once per player, atomic grant with existing winter database."""
-    # Game/account creation is separate and idempotent; the grant itself is atomic.
-    try:
-        with sqlite3.connect(DB_NAME, timeout=20) as db:
-            db.execute('ATTACH DATABASE ? AS birthday_winter', (str(_birthday_event_db()),))
-            db.execute('BEGIN IMMEDIATE')
-            if not db.execute('SELECT 1 FROM users WHERE user_id=?', (uid,)).fetchone():
-                return False, 'Сначала создай профиль через /start.'
-            row = db.execute('INSERT OR IGNORE INTO birthday_gifts(user_id,claimed_at) VALUES(?,?)',
-                             (uid, _birthday_now().isoformat()))
-            if not row.rowcount:
-                return False, '✅ Ты уже забрал подарок первого дня рождения!'
-            db.execute('UPDATE users SET coins=COALESCE(coins,0)+10000 WHERE user_id=?', (uid,))
-            db.execute('INSERT INTO birthday_winter.winter_players(user_id,snowflakes) VALUES(?,100) '
-                       'ON CONFLICT(user_id) DO UPDATE SET snowflakes=snowflakes+100', (uid,))
-            db.execute("INSERT INTO birthday_winter.winter_cases(user_id,case_key,count) "
-                       "VALUES(?,'gold',3) ON CONFLICT(user_id,case_key) "
-                       "DO UPDATE SET count=count+3", (uid,))
-            db.execute('INSERT OR IGNORE INTO birthday_winter.winter_owned_titles '
-                       '(user_id,title_key,price) VALUES(?,?,0)', (uid, _BIRTHDAY_TITLE_KEY))
-        return True, ('🎉 <b>ПОДАРОК ПОЛУЧЕН!</b>\n\n'
-                      '💰 +10 000 монет\n❄️ +100 снежинок\n'
-                      '🥇 +3 золотых кейса\n'
-                      '🏆 Новый титул «🎂 С нами с первого года»!\n\n'
-                      'Титул можно установить в разделе «Мои титулы».')
-    except Exception:
-        logging.getLogger('birthday').exception('Ошибка выдачи подарка Mentral uid=%s', uid)
-        return False, '⚠️ Ошибка выдачи подарка. Повтори попытку позже.'
-
-
-def _birthday_game_reward(uid, game):
-    """Award each game at most once daily; on retries no double payout."""
-    day = _birthday_now().date().isoformat()
-    try:
-        with sqlite3.connect(DB_NAME, timeout=20) as db:
-            db.execute('ATTACH DATABASE ? AS birthday_winter', (str(_birthday_event_db()),))
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('INSERT OR IGNORE INTO birthday_game_rewards '
-                             '(user_id,day,game,claimed_at) VALUES(?,?,?,?)',
-                             (uid, day, game, _birthday_now().isoformat()))
-            if not row.rowcount:
-                return '✅ Награда за эту игру сегодня уже получена. Завтра можно снова!'
-            db.execute('UPDATE users SET coins=COALESCE(coins,0)+150 WHERE user_id=?', (uid,))
-            db.execute('INSERT INTO birthday_winter.winter_players(user_id,snowflakes) VALUES(?,2) '
-                       'ON CONFLICT(user_id) DO UPDATE SET snowflakes=snowflakes+2', (uid,))
-        return '💰 +150 монет · ❄️ +2 снежинки'
-    except Exception:
-        logging.getLogger('birthday').exception('Ошибка награды мини-игры uid=%s game=%s', uid, game)
-        return '⚠️ Ошибка начисления. Обратись к администрации.'
-
-
-def _birthday_waiting():
-    """Единственная проверка ожидания: /bday off сразу открывает праздник."""
-    return _birthday_splash_enabled() and _birthday_now() < _BIRTHDAY_START
-
-
-def _birthday_screen(uid, staff_mode=False, force_countdown=False):
-    """Заставка ДО праздника, обычное меню ПОСЛЕ ожидания.
-
-    Кнопки игр/подарка не имеют собственных календарных блокировок.
-    """
-    now = _birthday_now()
-    waiting = _birthday_waiting() or (force_countdown and now < _BIRTHDAY_START)
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    if waiting:
-        seconds = max(0, int((_BIRTHDAY_START - now).total_seconds()))
-        days, rest = divmod(seconds, 86400)
-        hours, rest = divmod(rest, 3600)
-        minutes = rest // 60
-        text = ('🎂 <b>Mentral.dev >_ · НАМ СКОРО 1 ГОД!</b>\n'
-                '━━━━━━━━━━━━━━━━━━\n\n'
-                '🎉 Готовим первый день рождения нашего сообщества!\n\n'
-                f'⏳ До открытия: <b>{days} д. {hours:02d} ч. {minutes:02d} мин.</b>\n'
-                '📅 27 декабря 2026, 00:00 МСК\n\n'
-                '🎁 В день открытия тебя ждут игры и подарок.')
-        kb.add(types.InlineKeyboardButton('🔄 Обновить отсчёт', callback_data='birthday:open'))
-        if _birthday_staff(uid):
-            kb.add(types.InlineKeyboardButton('🧪 Войти как сотрудник', callback_data='birthday:staff_enter'))
-        kb.add(types.InlineKeyboardButton('🏠 Главное меню', callback_data='birthday:home'))
-        return text, kb
-
-    text = ('🎂 <b>Mentral.dev >_ · НАМ 1 ГОД!</b>\n'
-            '━━━━━━━━━━━━━━━━━━\n\n'
-            '🎉 Добро пожаловать на день рождения Mentral.dev >_!\n'
-            '🎮 Выбирай праздничные игры.\n'
-            '🎁 Забирай подарок первого года!\n\n'
-            '👇 Выбери раздел:')
-    if staff_mode and _birthday_staff(uid) and now < _BIRTHDAY_START:
-        text += '\n\n🧪 <i>Режим сотрудника: игры без начисления наград.</i>'
-        kb.row(types.InlineKeyboardButton('🎮 Игры', callback_data='birthday:games:1'),
-               types.InlineKeyboardButton('🎁 Подарок (просмотр)', callback_data='birthday:gift_test'))
-    else:
-        kb.row(types.InlineKeyboardButton('🎮 Игры', callback_data='birthday:games:0'),
-               types.InlineKeyboardButton('🎁 Подарок', callback_data='birthday:gift'))
-    kb.add(types.InlineKeyboardButton('🏠 Главное меню', callback_data='birthday:home'))
-    return text, kb
-
-
-def _birthday_games_menu(uid, test):
-    if test and not _birthday_staff(uid):
-        return None
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    buttons = [types.InlineKeyboardButton(name, callback_data=f'birthday:start:{key}:{int(test)}')
-               for key, name in _BIRTHDAY_GAMES.items()]
-    for start in range(0, len(buttons), 2):
-        kb.row(*buttons[start:start+2])
-    kb.add(types.InlineKeyboardButton('⬅️ Назад',
-                                      callback_data='birthday:staff_enter' if test else 'birthday:open'))
-    text = ('🧪 <b>ТЕСТ ПРАЗДНИЧНЫХ ИГР</b>' if test else '🎮 <b>ИГРЫ ДНЯ РОЖДЕНИЯ</b>')
-    text += ('\n\nВ тестовом режиме награды не начисляются.' if test else
-             '\n\nЗа победу: +150 монет и +2 снежинки. Награда каждой игры — раз в день.')
-    return text, kb
-
-
-def _birthday_game_view(game, step, correct, nonce, test, note=''):
-    kb = types.InlineKeyboardMarkup(row_width=3)
-    if game == 'balloons':
-        text = '🎈 <b>ЛОПНИ ШАРИК</b>\n\nОдин из шариков содержит праздничный приз. Выбирай!'
-        labels = ['🎈 Красный', '🎈 Синий', '🎈 Золотой']
-    elif game == 'cake':
-        steps = ['корж', 'ягоды', 'свечу']
-        text = ('🎂 <b>СОБЕРИ ТОРТ</b>\n\n'
-                f'Шаг {step+1}/3. Добавь: <b>{steps[step]}</b>.\n'
-                'Собери ингредиенты в правильном порядке!')
-        labels = ['🍰 Корж', '🍓 Ягоды', '🕯 Свеча']
-    else:
-        text = '🎁 <b>ТАЙНЫЙ ПОДАРОК</b>\n\nВ какой коробке спрятан сюрприз?'
-        labels = ['🎁 1', '🎁 2', '🎁 3']
-    kb.row(*(types.InlineKeyboardButton(label, callback_data=f'birthday:move:{nonce}:{i}')
-             for i, label in enumerate(labels)))
-    kb.add(types.InlineKeyboardButton('⬅️ К играм', callback_data=f'birthday:games:{int(test)}'))
-    if note:
-        text += '\n\n' + html.escape(note)
-    return text, kb
-
-
-def _birthday_start_game(uid, game, test):
-    if game not in _BIRTHDAY_GAMES:
-        return None
-    if test and not _birthday_staff(uid):
-        return None
-    nonce = _birthday_secrets.token_hex(5)
-    correct = random.randrange(3)
-    with sqlite3.connect(DB_NAME, timeout=15) as db:
-        db.execute('INSERT INTO birthday_sessions(user_id,mode,step,correct,nonce,test) '
-                   'VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET '
-                   'mode=excluded.mode,step=excluded.step,correct=excluded.correct,'
-                   'nonce=excluded.nonce,test=excluded.test',
-                   (uid, game, 0, correct, nonce, int(test)))
-    return _birthday_game_view(game, 0, correct, nonce, test)
-
-
-def _birthday_move(uid, nonce, choice):
-    if choice not in (0, 1, 2):
-        return None
-    with _BIRTHDAY_LOCK:
-        with sqlite3.connect(DB_NAME, timeout=15) as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT mode,step,correct,test FROM birthday_sessions '
-                             'WHERE user_id=? AND nonce=?', (uid, nonce)).fetchone()
-            if not row:
-                return None
-            game, step, correct, test = row
-            if test and not _birthday_staff(uid):
-                return None
-            won = choice == (step if game == 'cake' else correct)
-            finished = not won or game != 'cake' or step == 2
-            if finished:
-                db.execute('DELETE FROM birthday_sessions WHERE user_id=? AND nonce=?', (uid, nonce))
-            else:
-                step += 1
-                nonce = _birthday_secrets.token_hex(5)
-                db.execute('UPDATE birthday_sessions SET step=?,nonce=? WHERE user_id=?',
-                           (step, nonce, uid))
-        if not finished:
-            return _birthday_game_view(game, step, correct, nonce, bool(test), '✅ Правильно! Продолжаем.')
-        text = ('🎉 <b>ПОБЕДА!</b>\n\n' if won else '❄️ <b>Не получилось!</b>\n\n')
-        text += _BIRTHDAY_GAMES[game] + '\n'
-        if won:
-            text += ('🧪 Тест пройден, награды не начислялись.' if test else
-                     _birthday_game_reward(uid, game))
-        else:
-            text += 'Можешь попробовать ещё раз.'
-        kb = types.InlineKeyboardMarkup(row_width=2)
-        kb.row(types.InlineKeyboardButton('🔄 Повторить', callback_data=f'birthday:start:{game}:{int(test)}'),
-               types.InlineKeyboardButton('⬅️ К играм', callback_data=f'birthday:games:{int(test)}'))
-        return text, kb
-
-
-def _birthday_edit(call, caption, keyboard):
-    try:
-        bot.edit_message_text(caption, chat_id=call.message.chat.id,
-                              message_id=call.message.message_id,
-                              reply_markup=keyboard, parse_mode='HTML')
-    except apihelper.ApiTelegramException as exc:
-        if 'message is not modified' not in str(exc).lower():
-            raise
-
-
-def _birthday_reply_open(message):
-    caption, keyboard = _birthday_screen(message.from_user.id)
-    bot.send_message(message.chat.id, caption, reply_markup=keyboard, parse_mode='HTML')
-
-
-# 🎂 Краткая команда управления заставкой дня рождения: /bday
-# Переключатель влияет только на экран ожидания; игры и подарок доступны всегда.
-def _bday_admin(uid, chat):
-    if getattr(chat, 'type', None) != 'private':
-        return False
-    return random_role(uid) in {'owner', 'developer', 'admin'}
-
-
-def _bday_panel():
-    enabled = _birthday_splash_enabled()
-    caption = ('🎂 <b>ЗАСТАВКА ДНЯ РОЖДЕНИЯ</b>\n\n'
-               f'Состояние: <b>{"🟢 Включена" if enabled else "🔴 Выключена"}</b>\n\n'
-               'При выключении кнопка дня рождения сразу показывает праздничное меню. '
-               'Переключатель влияет только на заставку, а не на игры и подарки.')
-    kb = types.InlineKeyboardMarkup()
-    if enabled:
-        kb.add(types.InlineKeyboardButton('🔴 Отключить заставку', callback_data='bday:off'))
-    else:
-        kb.add(types.InlineKeyboardButton('🟢 Включить заставку', callback_data='bday:on'))
-    return caption, kb
-
-
-@bot.message_handler(commands=['bday'])
-def bday_command(message):
-    if not _bday_admin(message.from_user.id, message.chat):
-        return bot.reply_to(message, '⛔ Команда доступна администрации в личных сообщениях.')
-    parts = (message.text or '').split()
-    if len(parts) > 2 or (len(parts) == 2 and parts[1].lower() not in ('on', 'off')):
-        return bot.reply_to(message, 'Используй /bday, /bday on или /bday off')
-    if len(parts) == 2:
-        _birthday_set_splash(parts[1].lower() == 'on')
-    caption, kb = _bday_panel()
-    return bot.send_message(message.chat.id, caption, reply_markup=kb, parse_mode='HTML')
-
-
-@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith('bday:'))
-def bday_callback(call):
-    if not _bday_admin(call.from_user.id, call.message.chat):
-        return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
-    action = call.data.partition(':')[2]
-    if action not in ('on', 'off'):
-        return bot.answer_callback_query(call.id, 'Неизвестная кнопка', show_alert=True)
-    _birthday_set_splash(action == 'on')
-    bot.answer_callback_query(call.id, '✅ Настройка сохранена')
-    caption, kb = _bday_panel()
-    try:
-        bot.edit_message_text(caption, chat_id=call.message.chat.id,
-                              message_id=call.message.message_id,
-                              reply_markup=kb, parse_mode='HTML')
-    except apihelper.ApiTelegramException as exc:
-        if 'message is not modified' not in str(exc).lower():
-            raise
-
-
-@bot.message_handler(commands=['birthday'])
-def _birthday_command(message):
-    _birthday_reply_open(message)
-
-
+@bot.message_handler(commands=['birthday_gift'])
 @bot.message_handler(func=lambda m: (m.text or '').strip() == '🎂 День рождения Mentral.dev >_')
-def _birthday_reply_button(message):
-    _birthday_reply_open(message)
+def retired_event_message(message):
+    bot.reply_to(message, 'Праздник завершён. Обнови меню командой /start.')
 
 
-@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith('birthday:'))
-def _birthday_callback(call):
-    uid = call.from_user.id
-    parts = (call.data or '').split(':')
-    action = parts[1] if len(parts) > 1 else ''
-    staff = _birthday_staff(uid)
+# Регистрируем раньше HolidayEvents, чтобы старый модуль не показывал снятую акцию.
+@bot.message_handler(commands=['holiday', 'newyear'])
+def show_winter_event(message):
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton('🎁 Ежедневный подарок', callback_data='holiday_daily'))
+    bot.reply_to(message, '🎄 Mentral.dev Studio >_ · Новогоднее событие\n'
+                 '20.12.2026–10.01.2027\n\n🎁 /daily_gift — подарок дня\n'
+                 '🎟 /promo КОД — использовать промокод', reply_markup=kb)
 
-    # Единственный экран ожидания: старые кнопки не обходят его.
-    # Сотрудник может войти в тестовое меню через отдельную кнопку.
-    staff_testing = (staff and (action == 'gift_test' or
-                  (action == 'games' and len(parts) == 3 and parts[2] == '1') or
-                  (action == 'start' and len(parts) == 4 and parts[3] == '1') or
-                  action == 'move'))
-    if _birthday_waiting() and action not in ('open', 'home', 'staff_enter') and not staff_testing:
-        caption, keyboard = _birthday_screen(uid)
-        bot.answer_callback_query(call.id, '⏳ До открытия ещё есть время')
-        return _birthday_edit(call, caption, keyboard)
 
-    if action == 'home' and len(parts) == 2:
-        caption, keyboard = ('🏠 <b>Random Bot · ГЛАВНОЕ МЕНЮ</b>', main_mune())
-    elif action == 'open' and len(parts) == 2:
-        caption, keyboard = _birthday_screen(uid)
-    elif action in ('staff_enter', 'staff') and len(parts) == 2:
-        if not staff:
-            return bot.answer_callback_query(call.id, '⛔ Только для сотрудников', show_alert=True)
-        caption, keyboard = _birthday_screen(uid, staff_mode=True)
-        # Войти как сотрудник открывает МЕНЮ, а не повторяет заставку.
-        if _birthday_waiting():
-            # Прямое меню сотрудника, независимо от заставки.
-            caption = ('🎂 <b>Mentral.dev >_ · ДЕНЬ РОЖДЕНИЯ</b>\n'
-                       '━━━━━━━━━━━━━━━━━━\n\n'
-                       '🧪 <b>Режим сотрудника</b>\n'
-                       'Можно проверять игры и подарок без реальных начислений.')
-            keyboard = types.InlineKeyboardMarkup(row_width=2)
-            keyboard.row(types.InlineKeyboardButton('🎮 Игры', callback_data='birthday:games:1'),
-                         types.InlineKeyboardButton('🎁 Подарок (просмотр)', callback_data='birthday:gift_test'))
-            keyboard.add(types.InlineKeyboardButton('⬅️ К заставке', callback_data='birthday:open'))
-    elif action == 'games' and len(parts) == 3 and parts[2] in ('0', '1'):
-        test = parts[2] == '1'
-        if test and not staff:
-            return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
-        result = _birthday_games_menu(uid, test)
-        if result is None:
-            return bot.answer_callback_query(call.id, 'Игры недоступны', show_alert=True)
-        caption, keyboard = result
-    elif action == 'gift_test' and len(parts) == 2:
-        if not staff:
-            return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
-        caption = ('🎁 <b>ПОДАРОК ПЕРВОГО ГОДА</b>\n\n'
-                   '💰 10 000 монет\n❄️ 100 снежинок\n'
-                   '🥇 3 золотых кейса\n🏆 Титул «🎂 С нами с первого года»\n\n'
-                   '🧪 Это просмотр сотрудника. Ничего не начислено.')
-        keyboard = types.InlineKeyboardMarkup()
-        keyboard.add(types.InlineKeyboardButton('⬅️ Назад', callback_data='birthday:staff_enter'))
-    elif action == 'gift' and len(parts) == 2:
-        ok, notice = _birthday_claim(uid)
-        if not ok:
-            return bot.answer_callback_query(call.id, notice[:190], show_alert=True)
-        caption = notice
-        keyboard = types.InlineKeyboardMarkup()
-        keyboard.add(types.InlineKeyboardButton('🎂 К празднику', callback_data='birthday:open'))
-    elif action == 'start' and len(parts) == 4 and parts[3] in ('0', '1'):
-        test = parts[3] == '1'
-        if test and not staff:
-            return bot.answer_callback_query(call.id, '⛔ Нет доступа', show_alert=True)
-        result = _birthday_start_game(uid, parts[2], test)
-        if result is None:
-            return bot.answer_callback_query(call.id, 'Игра недоступна', show_alert=True)
-        caption, keyboard = result
-    elif action == 'move' and len(parts) == 4:
+NY_MESSAGE = """🎄 <b>С НОВЫМ 2027 ГОДОМ!</b> 🎄
+
+🎉 УРААААА! Вот и наступил 2027 год!
+
+Команда <b>Mentral.dev Studio &gt;_</b> поздравляет всех участников нашего сообщества с Новым годом!
+
+Спасибо каждому, кто был с нами в этом году, тестировал наших ботов, предлагал идеи и помогал развивать наши проекты.
+
+🚀 Впереди нас ждут новые обновления, интересные проекты и ещё больше возможностей!
+
+Желаем вам счастья, здоровья, исполнения желаний, успешных релизов и как можно меньше багов!
+
+❤️ Спасибо, что вы с нами!
+
+<b>С Новой годой!</b>
+<b>Mentral.dev Studio &gt;_</b>"""
+NY_START = datetime(2027, 1, 1, tzinfo=ZoneInfo('Asia/Yekaterinburg')).timestamp()
+NY_END = NY_START + 86400
+
+
+@bot.message_handler(commands=['test_newyear'])
+def preview_newyear(message):
+    if message.chat.type != 'private':
+        return bot.reply_to(message, 'Открой личный чат с ботом для предпросмотра.')
+    try:
+        allowed = mentral_bot.is_dev_or_owner(message.from_user.id)
+    except Exception:
+        return bot.reply_to(message, 'Не удалось проверить права через Mentral API.')
+    if not allowed:
+        return bot.reply_to(message, 'Доступно только владельцу и разработчикам.')
+    bot.send_message(message.chat.id, NY_MESSAGE, parse_mode='HTML')
+
+
+def ny_deliver():
+    # Только в первый день года. Перед отправкой фиксируем попытку на диске.
+    if not NY_START <= time.time() < NY_END:
+        return
+    from contextlib import closing
+    with closing(sqlite3.connect(DB_NAME, timeout=15)) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS random_newyear_delivery (
+            year INTEGER, user_id INTEGER, state TEXT NOT NULL, message_id INTEGER,
+            PRIMARY KEY(year, user_id))""")
+        eligible = """ FROM users u WHERE u.user_id>0 AND u.notifications=1
+            AND lower(coalesce(u.status,'')) NOT IN ('banned','frozen')
+            AND coalesce(u.global_ban_kind,'')=''
+            AND NOT EXISTS (SELECT 1 FROM punishments p WHERE p.user_id=u.user_id)
+            AND NOT EXISTS (SELECT 1 FROM random_newyear_delivery d
+                            WHERE d.year=2027 AND d.user_id=u.user_id)"""
+        for uid, in db.execute('SELECT DISTINCT u.user_id' + eligible).fetchall():
+            if not NY_START <= time.time() < NY_END:
+                break
+            with db:
+                claimed = db.execute("""INSERT OR IGNORE INTO random_newyear_delivery
+                    (year,user_id,state) SELECT 2027,u.user_id,'sending'""" +
+                    eligible + ' AND u.user_id=?', (uid,)).rowcount
+            if not claimed:
+                continue
+            try:
+                sent = bot.send_message(uid, NY_MESSAGE, parse_mode='HTML')
+                state, mid = 'sent', sent.message_id
+            except Exception as exc:
+                # Тайм-аут не доказывает, что Telegram не принял сообщение.
+                logging.warning('New Year delivery uid=%s: %s', uid, type(exc).__name__)
+                state, mid = 'uncertain', None
+            with db:
+                db.execute("""UPDATE random_newyear_delivery SET state=?,message_id=?
+                              WHERE year=2027 AND user_id=?""", (state, mid, uid))
+            time.sleep(0.1)
+
+
+def ny_scheduler():
+    while time.time() < NY_END:
+        wait = NY_START - time.time()
+        if wait > 0:
+            time.sleep(min(wait, 60))
+            continue
         try:
-            choice = int(parts[3])
-        except ValueError:
-            return bot.answer_callback_query(call.id, 'Неверная кнопка', show_alert=True)
-        result = _birthday_move(uid, parts[2], choice)
-        if result is None:
-            return bot.answer_callback_query(call.id, '⏳ Старая или недоступная партия', show_alert=True)
-        caption, keyboard = result
-    else:
-        return bot.answer_callback_query(call.id, 'Неизвестная кнопка', show_alert=True)
-    bot.answer_callback_query(call.id)
-    return _birthday_edit(call, caption, keyboard)
+            ny_deliver()
+            return
+        except sqlite3.Error:
+            logging.exception('Ошибка SQLite при отправке поздравлений')
+            time.sleep(30)
+
 
 def send_main_reply_menu(chat_id, first_name=None, text=None):
     if text is None:
@@ -2308,7 +2005,6 @@ def regular_shop_menu():
     return kb
 
 
-# Ограниченная коллекция: день рождения и кастомные титулы добавим отдельным патчем.
 SNOW_TITLES = {
     'winter_2027': ('🎆 Новый год 2027', 90),
     'snow_collector': ('❄️ Снежный коллекционер', 150),
@@ -2319,8 +2015,7 @@ for _key, (_name, _price) in SNOW_TITLES.items():
 
 def snow_shop_text(uid):
     return (f'❄️ <b>МАГАЗИН СНЕЖИНОК</b>\n\nБаланс: <b>{get_candies(uid)}</b> ❄️\n\n'
-            'Купленные титулы доступны в разделе «Мои титулы».\n'
-            '🎂 Титулы дня рождения и ✍️ кастомные титулы — в следующих патчах.')
+            'Купленные титулы доступны в разделе «Мои титулы».')
 
 
 def snow_shop_keyboard(uid):
@@ -2986,7 +2681,7 @@ def legacy_november_calendar_callback(call):
     return _ui_edit(call, text, keyboard)
 
 
-# ============ 🎄 Новый год и день рождения комьюнити ============
+# ============ 🎄 Новогоднее событие ============
 from newyear_random_db import HolidayEvents
 
 holiday_events = HolidayEvents(
@@ -4376,7 +4071,7 @@ def _tech_area_for_update(update):
         return None
     if cmd in {'/calendar','/december'} or value in ('📅 Календарь ноября', '📅 Календарь декабря','📅 Календарь декабря'):
         return 'calendar'
-    if cmd in {'/daily_gift', '/birthday_gift', '/promo', '/newyear', '/holiday'}:
+    if cmd in {'/daily_gift', '/promo', '/newyear', '/holiday'}:
         return 'rewards'
     if cmd in {'/sell_emoji'} or value == '🏪 Рынок' or value in {
         '📦 Мои лоты', '⬅ Рынок', '◀️ Предыдущая страница рынка',
@@ -7336,7 +7031,7 @@ def handle_messages(message):
 # ==============================
 
 # Общая папка logs находится над папками Random_bot и Master_bot.
-LOG_DIR = Path(os.environ["LOG_DIR"])
+LOG_DIR = Path(os.getenv("LOG_DIR") or _CONFIG_DIR / "logs")
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "random_bot.log"
 error_logger = logging.getLogger("random_bot.errors")
@@ -7458,4 +7153,7 @@ bot.exception_handler = GlobalExceptionHandler()
 
 print("[ Успешно ] Бот запущен и готов к работе!")
 
-bot.polling(non_stop=True, timeout=70)
+if __name__ == '__main__':
+    if os.getenv('RANDOM_NEWYEAR_BROADCAST', '0').strip() == '1':
+        threading.Thread(target=ny_scheduler, name='random-newyear', daemon=True).start()
+    bot.polling(non_stop=True, timeout=70)

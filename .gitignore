@@ -1,0 +1,8 @@
+__pycache__/
+logs/
+
+bot.env
+*.db
+
+random_bot_1.7.2.py
+random_bot_fixed.py
